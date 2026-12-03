@@ -33,6 +33,7 @@
   .status{display:inline-flex;align-items:center;gap:7px;font-size:14px;margin-top:5px;opacity:.92}
   .status i{width:11px;height:11px;border-radius:50%;background:#e0a39a;display:inline-block}
   .status.on i{background:#7ee2a8}
+  .status.pend i{background:#f2b705}
   .quem{flex:none;background:rgba(255,255,255,.16);border:0;color:#fff;border-radius:999px;padding:0 16px;font:600 16px var(--corpo);min-height:46px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
   main{padding:14px 14px 0;max-width:640px;margin:0 auto}
@@ -253,7 +254,7 @@
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
-  getFirestore, collection, doc, onSnapshot, query, orderBy, limit, where, getDocs,
+  getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, onSnapshot, query, orderBy, limit, where, getDocs,
   writeBatch, increment, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
@@ -267,7 +268,13 @@ const firebaseConfig = {
   measurementId: "G-46H3NG6BGB"
 };
 const app = initializeApp(firebaseConfig);
-const db = getFirestore(app);
+let db;
+try{
+  db = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
+}catch(e){
+  console.warn("Sem cache offline persistente:", e);
+  db = getFirestore(app);
+}
 const itensRef = collection(db, "itens");
 const contRef = collection(db, "contagens");
 
@@ -400,7 +407,7 @@ const FILTROS = [
 
 /* ---------- estado e utilidades ---------- */
 const $ = (s) => document.querySelector(s);
-const state = { docs:{}, hist:[], itens:[], filtro:"", busca:"", soContados:true };
+const state = { docs:{}, hist:[], itens:[], filtro:"", busca:"", soContados:true, net:{ fromCache:false, pendItens:false, pendHist:false } };
 const folha = { id:null, campo:null, rasc:{} };
 const nf = new Intl.NumberFormat("pt-BR");
 const fmt = (n) => nf.format(n || 0);
@@ -486,18 +493,25 @@ document.querySelectorAll("nav button").forEach(b => b.addEventListener("click",
 onSnapshot(itensRef, { includeMetadataChanges: true }, (snap) => {
   state.docs = {};
   snap.docs.forEach(d => { state.docs[d.id] = d.data(); });
-  const online = !snap.metadata.fromCache;
-  $("#status").classList.toggle("on", online);
-  $("#statusTxt").textContent = online ? "Sincronizado" : "Sem conexão";
+  state.net.fromCache = snap.metadata.fromCache; state.net.pendItens = snap.metadata.hasPendingWrites; atualizaStatus();
   montaItens();
   renderTudo();
   if(folha.id) atualizaFolhaTotais();
 }, erro);
 
-onSnapshot(query(contRef, orderBy("ts","desc"), limit(100)), (snap) => {
+onSnapshot(query(contRef, orderBy("ts","desc"), limit(100)), { includeMetadataChanges: true }, (snap) => {
   state.hist = snap.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps:"estimate" }) }));
+  state.net.pendHist = snap.metadata.hasPendingWrites; atualizaStatus();
   renderHist();
 }, erro);
+
+function atualizaStatus(){
+  const off = state.net.fromCache || !navigator.onLine;
+  const pend = state.net.pendItens || state.net.pendHist;
+  $("#status").classList.toggle("on", !off && !pend);
+  $("#status").classList.toggle("pend", off || pend);
+  $("#statusTxt").textContent = off ? (pend ? "Offline · falta enviar" : "Offline · salvo aqui") : (pend ? "Enviando…" : "Sincronizado");
+}
 
 /* ---------- lista "Contar" ---------- */
 function renderTudo(){ renderChips(); renderLista(); renderTotais(); }
@@ -627,10 +641,23 @@ function calcular(it, campo){
   return { total, detalhe: partes.join(" + ") };
 }
 
+const RASC = "rasc:";
+function salvaRasc(){
+  if(!folha.id) return;
+  try{
+    const vazio = Object.values(folha.rasc).every(d => !Object.values(d.v).some(Boolean) && !d.a && !d.b);
+    if(vazio) localStorage.removeItem(RASC + folha.id);
+    else localStorage.setItem(RASC + folha.id, JSON.stringify(folha.rasc));
+  }catch{}
+}
+function carregaRasc(id){ try{ return JSON.parse(localStorage.getItem(RASC + id)) || {}; }catch{ return {}; } }
+function limpaRascs(){ try{ Object.keys(localStorage).filter(k => k.startsWith(RASC)).forEach(k => localStorage.removeItem(k)); }catch{} }
+
 function abrirFolha(id){
   const it = itemPorId(id); if(!it) return;
-  folha.id = id; folha.campo = it.campos[0].id; folha.rasc = {};
+  folha.id = id; folha.campo = it.campos[0].id; folha.rasc = carregaRasc(id);
   renderFolha();
+  if(Object.keys(folha.rasc).length) toast("Rascunho recuperado: confira antes de somar");
   $("#folha").classList.add("aberta");
   $("#fCorpo").scrollTop = 0;
   history.pushState({ folha:true }, "");
@@ -717,10 +744,11 @@ async function somarFolha(){
     qtd:total, detalhe, contador:quem(), ts:serverTimestamp()
   });
   delete folha.rasc[campo.id];
+  salvaRasc();
   renderFolha();
   if(navigator.vibrate) navigator.vibrate(30);
   toast(`+${fmt(total)} somados`);
-  try{ await batch.commit(); }catch(e){ erro(e); }
+  batch.commit().catch(erro);
 }
 
 /* eventos da tela de contagem */
@@ -733,7 +761,7 @@ $("#fCorpo").addEventListener("click", (e) => {
     const novo = Math.max(0, num(inp.value) + num(b.dataset.passo));
     inp.value = novo || "";
     rascDe(folha.campo).v[k] = inp.value;
-    atualizaCalc(); return;
+    salvaRasc(); atualizaCalc(); return;
   }
   if(b.hasAttribute("data-renomear")) renomear(it.id);
   if(b.hasAttribute("data-excluir")) excluir(it.id);
@@ -744,7 +772,7 @@ $("#fCorpo").addEventListener("input", (e) => {
   const d = rascDe(folha.campo);
   if(t.dataset.livre) d[t.dataset.livre] = t.value;
   else d.v[+t.closest(".lin").dataset.k] = t.value;
-  atualizaCalc();
+  salvaRasc(); atualizaCalc();
 });
 $("#fCorpo").addEventListener("focusin", (e) => { if(e.target.tagName === "INPUT") setTimeout(() => e.target.select(), 0); });
 $("#fSomar").addEventListener("click", somarFolha);
@@ -760,7 +788,7 @@ async function novoItem(sugestao = ""){
   try{
     const batch = writeBatch(db);
     batch.set(doc(itensRef), { nome, custom:true, totais:{}, criadoEm:serverTimestamp() });
-    await batch.commit();
+    batch.commit().catch(erro);
     state.busca = ""; $("#busca").value = ""; atualizaBusca();
     state.filtro = "novos"; renderChips(); renderLista();
     toast("Item criado");
@@ -774,7 +802,7 @@ async function renomear(id){
   try{
     const batch = writeBatch(db);
     batch.set(doc(itensRef, id), { nome }, { merge:true });
-    await batch.commit();
+    batch.commit().catch(erro);
     $("#fTitulo").textContent = nome;
     toast("Nome alterado");
   }catch(e){ erro(e); }
@@ -784,7 +812,7 @@ async function apagarLotes(snap){
   for(let i = 0; i < snap.docs.length; i += 400){
     const b = writeBatch(db);
     snap.docs.slice(i, i + 400).forEach(d => b.delete(d.ref));
-    await b.commit();
+    b.commit().catch(erro);
   }
 }
 async function excluir(id){
@@ -793,7 +821,7 @@ async function excluir(id){
   try{
     fecharFolha(false);
     await apagarLotes(await getDocs(query(contRef, where("itemId","==",id))));
-    const b = writeBatch(db); b.delete(doc(itensRef, id)); await b.commit();
+    const b = writeBatch(db); b.delete(doc(itensRef, id)); b.commit().catch(erro);
     toast("Item excluído");
   }catch(e){ erro(e); }
 }
@@ -805,12 +833,13 @@ async function desfazer(cid){
     const b = writeBatch(db);
     b.delete(doc(contRef, cid));
     b.set(doc(itensRef, c.itemId), { totais:{ [c.campo || "q"]: increment(-c.qtd) } }, { merge:true });
-    await b.commit();
+    b.commit().catch(erro);
     toast("Contagem desfeita");
   }catch(e){ erro(e); }
 }
 
 async function zerarTudo(){
+  if(!navigator.onLine || state.net.fromCache){ toast("Zerar precisa de internet. Conecte e tente de novo."); return; }
   if(!await dialogo({ titulo:"Zerar tudo?", texto:"Todos os totais voltam a zero e o histórico é apagado.\nUse só ao começar uma nova contagem.", ok:"Continuar", perigo:true })) return;
   if(!await dialogo({ titulo:"Tem certeza?", texto:"Isso não pode ser desfeito.", ok:"Sim, zerar", perigo:true })) return;
   try{
@@ -821,6 +850,7 @@ async function zerarTudo(){
       await b.commit();
     }
     await apagarLotes(await getDocs(contRef));
+    limpaRascs();
     toast("Contagem zerada");
   }catch(e){ erro(e); }
 }
@@ -1003,6 +1033,10 @@ $("#btnQuem").addEventListener("click", async () => {
   if(n !== null){ localStorage.setItem("contador_nome", n.trim()); atualizaQuem(); }
 });
 
+if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+window.addEventListener("online", atualizaStatus);
+window.addEventListener("offline", atualizaStatus);
+setTimeout(() => { if(navigator.onLine && !window.PDFLib) carregaScript("https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js").catch(() => {}); }, 4000);
 if("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 montaItens(); renderTudo(); atualizaQuem();
 if(!quem()) setTimeout(() => $("#btnQuem").click(), 400);
