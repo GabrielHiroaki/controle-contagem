@@ -618,7 +618,7 @@ function homeHtml(){
   const cats = [{ id:"branco", nome:"Ovos brancos" }, { id:"vermelho", nome:"Ovos vermelhos" }, { id:"outros", nome:"Outros ovos" }, { id:"emb", nome:"Embalagens" }];
   if(state.itens.some(i => i.custom)) cats.push({ id:"novos", nome:"Itens novos" });
   const tile = (c) => {
-    const arr = state.itens.filter(i => i.cat === c.id), f = arr.filter(feito).length;
+    const arr = state.itens.filter(i => i.cat === c.id), f = arr.filter(i => feito(i)).length;
     return `<button class="tile" data-filtro="${c.id}"><b>${c.nome}</b><span>${f} de ${arr.length} contados</span></button>`;
   };
   return `<p class="dica">Digite o nome ou o código do item na busca acima, ou escolha um grupo:</p>
