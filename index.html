@@ -1004,17 +1004,35 @@ async function preencherPdf(PDFLib, modelo, d){
   // primeiro usam as linhas em branco do fim da tabela da página 2
   const simples = extras.filter(e => !e.cx && !e.bdj);
   const sobras = extras.filter(e => e.cx || e.bdj);
-  simples.slice(0, PDF_POS.livresP2.length).forEach((it, k) => {
-    const y = PDF_POS.livresP2[k];
-    if(it.cod) centro(p2, it.cod, 44, y, 8);
-    let nm = limpa(it.nome);
-    while(nm.length > 3 && negrito.widthOfTextAtSize(nm, 8) > 205) nm = nm.slice(0, -2);
-    p2.drawText(nm, { x: PDF_POS.tipoX, y: y - 2.8, size: 8, font: negrito, color: tinta });
+
+  // usa as 3 linhas em branco e cria outras iguais logo abaixo
+  const linhas = PDF_POS.livresP2.slice();
+  const ultima = linhas[linhas.length - 1];
+  const base = await PDFDocument.load(modelo);
+  const [linhaVazia] = await pdf.embedPages([base.getPages()[1]],
+    [{ left: 0, right: 390, bottom: ultima - 9, top: ultima + 9 }]);
+  let yNova = ultima - 17.4;
+  while(linhas.length < simples.length && yNova > 40){
+    p2.drawPage(linhaVazia, { x: 0, y: yNova - 9 });
+    linhas.push(yNova);
+    yNova -= 17.4;
+  }
+
+  const preto = rgb(0, 0, 0);
+  const xCod = typeof codX !== "undefined" ? codX : 44;
+  simples.slice(0, linhas.length).forEach((it, k) => {
+    const y = linhas[k];
+    if(it.cod){
+      const w = negrito.widthOfTextAtSize(limpa(it.cod), 9);
+      p2.drawText(limpa(it.cod), { x: xCod - w / 2, y: y - 3.1, size: 9, font: negrito, color: preto });
+    }
+    let nm = limpa(it.nome).toUpperCase();
+    while(nm.length > 3 && negrito.widthOfTextAtSize(nm, 9) > 205) nm = nm.slice(0, -1);
+    p2.drawText(nm, { x: PDF_POS.tipoX, y: y - 3.1, size: 9, font: negrito, color: preto });
     centro(p2, pdfNum(it.q), PDF_POS.colQ, y);
   });
-  sobras.push(...simples.slice(PDF_POS.livresP2.length));
+  sobras.push(...simples.slice(linhas.length));
   extras.length = 0; extras.push(...sobras);
-
   // o que ainda sobrar vai para uma página extra, no mesmo estilo
   if(extras.length){
     const W = 595.2, Hh = 841.68;
