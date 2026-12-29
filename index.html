@@ -172,6 +172,7 @@
 <header>
   <div>
     <h1>Contagem</h1>
+    <div style="font:700 15px var(--titulo);letter-spacing:.12em;opacity:.85">CAMVA</div>
     <span class="status" id="status"><i></i><span id="statusTxt">Conectando…</span></span>
   </div>
   <button class="quem" id="btnQuem">Quem está contando?</button>
@@ -193,6 +194,7 @@
 
   <!-- TOTAIS -->
   <section class="aba" id="aba-totais">
+    <select class="campo selMes" aria-label="Mês" style="margin-bottom:12px"></select>
     <div class="resumo"><span id="resumoTxt"></span><button class="chip" id="btnSoContados"></button></div>
     <div id="totais"></div>
     <div class="acoes">
@@ -200,13 +202,14 @@
     </div>
     <div class="acoes">
       <button class="btn suave" id="btnCopiar">Copiar texto</button>
-      <button class="btn perigo" id="btnZerar">Zerar tudo</button>
+      <button class="btn perigo" id="btnZerar">Zerar este mês</button>
     </div>
   </section>
 
   <!-- HISTÓRICO -->
   <section class="aba" id="aba-hist">
-    <div class="resumo"><span>Últimas 100 contagens. Toque em Desfazer para corrigir um erro.</span></div>
+    <select class="campo selMes" aria-label="Mês" style="margin-bottom:12px"></select>
+    <div class="resumo"><span>Contagens do mês escolhido. Desfazer só vale no mês atual.</span></div>
     <div id="hist"></div>
   </section>
 </main>
@@ -255,7 +258,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
   getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, onSnapshot, query, orderBy, limit, where, getDocs,
-  writeBatch, increment, serverTimestamp
+  writeBatch, increment, serverTimestamp, runTransaction, deleteField
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -407,7 +410,10 @@ const FILTROS = [
 
 /* ---------- estado e utilidades ---------- */
 const $ = (s) => document.querySelector(s);
-const state = { docs:{}, hist:[], itens:[], filtro:"", busca:"", soContados:true, net:{ fromCache:false, pendItens:false, pendHist:false } };
+const mesDe = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+let mesHoje = mesDe(new Date());
+const nomeMes = (m) => new Date(+m.slice(0,4), +m.slice(5) - 1, 1).toLocaleDateString("pt-BR", { month:"long", year:"numeric" });
+const state = { ver:mesHoje, todos:[], docs:{}, hist:[], itens:[], filtro:"", busca:"", soContados:true, net:{ fromCache:false, pendItens:false, pendHist:false } };
 const folha = { id:null, campo:null, rasc:{} };
 const nf = new Intl.NumberFormat("pt-BR");
 const fmt = (n) => nf.format(n || 0);
@@ -438,13 +444,14 @@ function dataBR(ts){
 }
 
 /* ---------- diálogo ---------- */
-function dialogo({ titulo, texto = "", campo = false, valor = "", ok = "OK", perigo = false }){
+function dialogo({ titulo, texto = "", extra = null, campo = false, valor = "", ok = "OK", perigo = false }){
   return new Promise(resolve => {
     const el = $("#modal");
     el.innerHTML = `<div class="caixa" role="dialog" aria-modal="true">
       <h2>${esc(titulo)}</h2>
       ${texto ? `<p>${esc(texto).replace(/\n/g, "<br>")}</p>` : ""}
       ${campo ? `<input class="campo" id="mCampo" value="${esc(valor)}" autocomplete="off">` : ""}
+      ${extra !== null ? `<p style="margin-bottom:6px">Código do item (opcional)</p><input class="campo" id="mCod" inputmode="numeric" maxlength="12" value="${esc(extra)}" autocomplete="off">` : ""}
       <div class="mbtns">
         <button class="btn suave" data-r="0">Cancelar</button>
         <button class="btn ${perigo ? "perigoCheio" : "verde"}" data-r="1">${esc(ok)}</button>
@@ -457,30 +464,72 @@ function dialogo({ titulo, texto = "", campo = false, valor = "", ok = "OK", per
       if(e.target === el) return fechar(null);
       const b = e.target.closest("button"); if(!b) return;
       if(b.dataset.r !== "1") return fechar(null);
-      fechar(campo ? inp.value : true);
+      fechar(extra !== null ? { nome:inp.value, cod:$("#mCod").value } : campo ? inp.value : true);
     };
-    if(inp) inp.onkeydown = (e) => { if(e.key === "Enter") fechar(inp.value); };
+    if(inp) inp.onkeydown = (e) => { if(e.key === "Enter") el.querySelector('[data-r="1"]').click(); };
   });
 }
 
 /* ---------- itens (catálogo + itens novos criados no app) ---------- */
-function totalDe(item, campoId){
+function totalDe(item, campoId, mes = mesHoje){
   const d = state.docs[item.id] || {};
-  return ((d.totais && d.totais[campoId]) || 0) + (campoId === "q" ? (d.total || 0) : 0);
+  return (((d.meses || {})[mes]) || {})[campoId] || 0;
 }
 function montaItens(){
   const cat = CATALOGO.map(c => ({ ...c }));
   const novos = Object.entries(state.docs)
     .filter(([id]) => !CAT_IDS.has(id))
     .map(([id, d]) => ({
-      id, cod:"", nome:d.nome || "(sem nome)", grupo:"ITENS NOVOS", cat:"novos", custom:true,
+      id, cod:d.cod || "", arq:!!d.arquivado, nome:d.nome || "(sem nome)", grupo:"ITENS NOVOS", cat:"novos", custom:true,
       campos:[{ id:"q", rotulo:"Quantidade", linhas:[] }], unid:"unidades"
     }))
     .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity:"base" }));
-  state.itens = cat.concat(novos);
+  state.todos = cat.concat(novos);
+  state.itens = state.todos.filter(i => !i.arq);
 }
 const itemPorId = (id) => state.itens.find(i => i.id === id);
-const feito = (i) => i.campos.some(c => totalDe(i, c.id) > 0);
+const feito = (i, mes = mesHoje) => i.campos.some(c => totalDe(i, c.id, mes) > 0);
+const listaDo = (mes) => state.todos.filter(i => !i.arq || feito(i, mes));
+
+/* passa contagens antigas (sem mês) para o mês em que foram feitas */
+let migrando = false;
+async function migrar(){
+  const antigos = Object.entries(state.docs).filter(([, d]) => d.total > 0 || Object.values(d.totais || {}).some(v => v > 0));
+  if(migrando || !antigos.length) return;
+  migrando = true;
+  try{
+    const tudo = await getDocs(contRef);
+    const semMes = tudo.docs.filter(d => !d.data().mes);
+    const mesC = (c) => mesDe(c.ts ? c.ts.toDate() : new Date());
+    const hoje = new Date();
+    const anterior = mesDe(new Date(hoje.getFullYear(), hoje.getMonth() - 1, 1));
+    for(const [id] of antigos){
+      const meus = semMes.map(d => d.data()).filter(c => c.itemId === id).map(mesC).sort();
+      const m = meus.pop() || anterior;
+      await runTransaction(db, async (tx) => {
+        const d = (await tx.get(doc(itensRef, id))).data(); if(!d) return;
+        const v = { ...(d.totais || {}) };
+        if(d.total) v.q = (v.q || 0) + d.total;
+        const soma = {};
+        Object.entries(v).forEach(([k, n]) => { soma[k] = increment(n); });
+        if(!Object.keys(soma).length) return;
+        tx.set(doc(itensRef, id), { meses:{ [m]:soma }, totais:deleteField(), total:deleteField() }, { merge:true });
+      });
+    }
+    for(let i = 0; i < semMes.length; i += 400){
+      const b = writeBatch(db);
+      semMes.slice(i, i + 400).forEach(d => b.update(d.ref, { mes:mesC(d.data()) }));
+      await b.commit();
+    }
+  }catch(e){ erro(e); }
+  migrando = false;
+}
+function renderMeses(){
+  const meses = new Set([mesHoje, state.ver]);
+  Object.values(state.docs).forEach(d => Object.entries(d.meses || {}).forEach(([m, v]) => { if(Object.values(v).some(n => n > 0)) meses.add(m); }));
+  const html = [...meses].sort().reverse().map(m => `<option value="${m}">${cap(nomeMes(m))}${m === mesHoje ? " (atual)" : ""}</option>`).join("");
+  document.querySelectorAll(".selMes").forEach(s => { s.innerHTML = html; s.value = state.ver; });
+}
 
 /* ---------- abas ---------- */
 document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => {
@@ -496,14 +545,34 @@ onSnapshot(itensRef, { includeMetadataChanges: true }, (snap) => {
   state.net.fromCache = snap.metadata.fromCache; state.net.pendItens = snap.metadata.hasPendingWrites; atualizaStatus();
   montaItens();
   renderTudo();
+  if(!snap.metadata.fromCache) migrar();
   if(folha.id) atualizaFolhaTotais();
 }, erro);
 
-onSnapshot(query(contRef, orderBy("ts","desc"), limit(100)), { includeMetadataChanges: true }, (snap) => {
-  state.hist = snap.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps:"estimate" }) }));
-  state.net.pendHist = snap.metadata.hasPendingWrites; atualizaStatus();
-  renderHist();
-}, erro);
+let pararHist;
+function ouvirHist(){
+  if(pararHist) pararHist();
+  state.hist = []; renderHist();
+  pararHist = onSnapshot(query(contRef, where("mes","==",state.ver)), { includeMetadataChanges: true }, (snap) => {
+    state.hist = snap.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps:"estimate" }) }))
+      .sort((a, b) => (b.ts ? b.ts.toMillis() : 0) - (a.ts ? a.ts.toMillis() : 0));
+    state.net.pendHist = snap.metadata.hasPendingWrites; atualizaStatus();
+    renderHist();
+  }, erro);
+}
+ouvirHist();
+function virarMes(){
+  const m = mesDe(new Date());
+  if(m === mesHoje) return false;
+  fecharFolha(false);
+  mesHoje = state.ver = m;
+  ouvirHist(); montaItens(); renderTudo();
+  toast("Mês novo: contagem zerada");
+  return true;
+}
+setInterval(virarMes, 30000);
+document.addEventListener("visibilitychange", () => { if(!document.hidden) virarMes(); });
+document.querySelectorAll(".selMes").forEach(s => s.addEventListener("change", () => { state.ver = s.value; renderTotais(); ouvirHist(); }));
 
 function atualizaStatus(){
   const off = state.net.fromCache || !navigator.onLine;
@@ -583,16 +652,18 @@ function renderLista(){
 
 /* ---------- totais ---------- */
 function valoresTexto(i){
-  return i.campos.length === 1
-    ? fmt(totalDe(i, i.campos[0].id)) + (i.unid ? " " + i.unid : "")
-    : `${fmt(totalDe(i, "cx"))} cx · ${fmt(totalDe(i, "bdj"))} bdj/est`;
+  const t = (c) => fmt(totalDe(i, c, state.ver));
+  return i.campos.length === 1 ? t(i.campos[0].id) + (i.unid ? " " + i.unid : "") : `${t("cx")} cx · ${t("bdj")} bdj/est`;
 }
 function renderTotais(){
-  const contados = state.itens.filter(feito).length;
-  $("#resumoTxt").textContent = `${contados} de ${state.itens.length} itens contados`;
+  renderMeses();
+  const todos = listaDo(state.ver);
+  const contados = todos.filter(i => feito(i, state.ver)).length;
+  $("#resumoTxt").textContent = `${contados} de ${todos.length} itens contados`;
+  $("#btnZerar").style.display = state.ver === mesHoje ? "" : "none";
   $("#btnSoContados").textContent = state.soContados ? "Só contados ✓" : "Mostrar todos";
   $("#btnSoContados").classList.toggle("on", state.soContados);
-  const itens = state.itens.filter(i => !state.soContados || feito(i));
+  const itens = todos.filter(i => !state.soContados || feito(i, state.ver));
   if(!itens.length){ $("#totais").innerHTML = `<div class="vazio">Nada contado ainda.<br>Os totais aparecem aqui conforme vocês contam.</div>`; return; }
   let html = "", g = "";
   itens.forEach(i => {
@@ -607,13 +678,13 @@ function renderTotais(){
 function renderHist(){
   const h = $("#hist");
   if(!state.hist.length){ h.innerHTML = `<div class="vazio">Nenhuma contagem registrada.</div>`; return; }
-  h.innerHTML = state.hist.map(c => {
+  h.innerHTML = state.hist.slice(0, 100).map(c => {
     const det = c.detalhe && c.detalhe !== String(c.qtd) ? c.detalhe + " · " : "";
     return `<div class="hist">
       <div class="l"><b>${c.cod ? esc(c.cod) + " · " : ""}${esc(c.itemNome)}</b>
         <small>${c.campoRotulo ? esc(c.campoRotulo) + " · " : ""}${esc(det)}${esc(c.contador || "sem nome")} · ${dataBR(c.ts)}</small></div>
       <div class="q">+${fmt(c.qtd)}</div>
-      <button data-desfazer="${c.id}">Desfazer</button>
+      ${state.ver === mesHoje ? `<button data-desfazer="${c.id}">Desfazer</button>` : ""}
     </div>`;
   }).join("");
 }
@@ -646,11 +717,11 @@ function salvaRasc(){
   if(!folha.id) return;
   try{
     const vazio = Object.values(folha.rasc).every(d => !Object.values(d.v).some(Boolean) && !d.a && !d.b);
-    if(vazio) localStorage.removeItem(RASC + folha.id);
-    else localStorage.setItem(RASC + folha.id, JSON.stringify(folha.rasc));
+    if(vazio) localStorage.removeItem(RASC + mesHoje + ":" + folha.id);
+    else localStorage.setItem(RASC + mesHoje + ":" + folha.id, JSON.stringify(folha.rasc));
   }catch{}
 }
-function carregaRasc(id){ try{ return JSON.parse(localStorage.getItem(RASC + id)) || {}; }catch{ return {}; } }
+function carregaRasc(id){ try{ return JSON.parse(localStorage.getItem(RASC + mesHoje + ":" + id)) || {}; }catch{ return {}; } }
 function limpaRascs(){ try{ Object.keys(localStorage).filter(k => k.startsWith(RASC)).forEach(k => localStorage.removeItem(k)); }catch{} }
 
 function abrirFolha(id){
@@ -705,7 +776,7 @@ function renderFolha(){
     </div>
   </div>`;
 
-  if(it.custom) html += `<div class="f-links"><button data-renomear>Renomear item</button><button data-excluir>Excluir item</button></div>`;
+  if(it.custom) html += `<div class="f-links"><button data-renomear>Editar nome / código</button><button data-excluir>Excluir item</button></div>`;
   $("#fCorpo").innerHTML = html;
   atualizaCalc();
 }
@@ -732,14 +803,15 @@ function atualizaFolhaTotais(){
 }
 
 async function somarFolha(){
+  if(virarMes()) return;
   const it = itemPorId(folha.id); if(!it) return;
   const campo = campoAtual(it);
   const { total, detalhe } = calcular(it, campo);
   if(!total){ toast("Preencha alguma quantidade"); return; }
   const batch = writeBatch(db);
-  batch.set(doc(itensRef, it.id), { totais:{ [campo.id]: increment(total) } }, { merge:true });
+  batch.set(doc(itensRef, it.id), { meses:{ [mesHoje]:{ [campo.id]: increment(total) } } }, { merge:true });
   batch.set(doc(contRef), {
-    itemId:it.id, itemNome:it.nome, cod:it.cod, campo:campo.id,
+    mes:mesHoje, itemId:it.id, itemNome:it.nome, cod:it.cod, campo:campo.id,
     campoRotulo: it.campos.length > 1 ? campo.rotulo : "",
     qtd:total, detalhe, contador:quem(), ts:serverTimestamp()
   });
@@ -781,31 +853,37 @@ $("#fFechar").addEventListener("click", () => fecharFolha(false));
 /* =====================================================================
    AÇÕES
    ===================================================================== */
-async function novoItem(sugestao = ""){
-  const nome = ((await dialogo({ titulo:"Novo item", texto:"Para algo que não está na lista.", campo:true, valor:sugestao, ok:"Criar" })) || "").trim();
-  if(!nome) return;
-  if(state.itens.some(i => norm(i.nome) === norm(nome))){ toast("Esse item já existe"); return; }
-  try{
-    const batch = writeBatch(db);
-    batch.set(doc(itensRef), { nome, custom:true, totais:{}, criadoEm:serverTimestamp() });
-    batch.commit().catch(erro);
-    state.busca = ""; $("#busca").value = ""; atualizaBusca();
-    state.filtro = "novos"; renderChips(); renderLista();
-    toast("Item criado");
-  }catch(e){ erro(e); }
+async function pedirItem(titulo, nome, cod, id){
+  let texto = "Nome do item";
+  for(;;){
+    const r = await dialogo({ titulo, texto, campo:true, valor:nome, extra:cod, ok:"Salvar" });
+    if(!r) return null;
+    nome = r.nome.trim(); cod = r.cod.trim();
+    if(!nome) return null;
+    const igual = state.itens.find(i => i.id !== id && (norm(i.nome) === norm(nome) || (cod && i.cod === cod)));
+    if(!igual) return { nome, cod };
+    texto = "Nome ou código já usado em: " + igual.nome;
+  }
 }
-
+async function novoItem(sugestao = ""){
+  const r = await pedirItem("Novo item", sugestao, "");
+  if(!r) return;
+  const b = writeBatch(db);
+  b.set(doc(itensRef), { ...r, custom:true, criadoEm:serverTimestamp() });
+  b.commit().catch(erro);
+  state.busca = ""; $("#busca").value = ""; atualizaBusca();
+  state.filtro = "novos"; renderChips(); renderLista();
+  toast("Item criado");
+}
 async function renomear(id){
   const it = itemPorId(id);
-  const nome = ((await dialogo({ titulo:"Renomear item", campo:true, valor:it.nome, ok:"Salvar" })) || "").trim();
-  if(!nome || nome === it.nome) return;
-  try{
-    const batch = writeBatch(db);
-    batch.set(doc(itensRef, id), { nome }, { merge:true });
-    batch.commit().catch(erro);
-    $("#fTitulo").textContent = nome;
-    toast("Nome alterado");
-  }catch(e){ erro(e); }
+  const r = await pedirItem("Editar item", it.nome, it.cod, id);
+  if(!r) return;
+  const b = writeBatch(db);
+  b.set(doc(itensRef, id), r, { merge:true });
+  b.commit().catch(erro);
+  setTimeout(renderFolha, 100);
+  toast("Item alterado");
 }
 
 async function apagarLotes(snap){
@@ -817,11 +895,16 @@ async function apagarLotes(snap){
 }
 async function excluir(id){
   const it = itemPorId(id);
-  if(!await dialogo({ titulo:"Excluir item?", texto:`“${it.nome}” e todo o histórico dele serão apagados.\nTotal atual: ${fmt(totalDe(it, "q"))}`, ok:"Excluir", perigo:true })) return;
+  if(!await dialogo({ titulo:"Excluir item?", texto:`“${it.nome}” sai da lista e a contagem deste mês é apagada. Os meses antigos continuam guardados.`, ok:"Excluir", perigo:true })) return;
   try{
     fecharFolha(false);
-    await apagarLotes(await getDocs(query(contRef, where("itemId","==",id))));
-    const b = writeBatch(db); b.delete(doc(itensRef, id)); b.commit().catch(erro);
+    const antigo = Object.keys(state.docs[id].meses || {}).some(m => m !== mesHoje && feito(it, m));
+    const snap = await getDocs(query(contRef, where("itemId","==",id)));
+    await apagarLotes({ docs:snap.docs.filter(d => !antigo || d.data().mes === mesHoje) });
+    const b = writeBatch(db);
+    if(antigo) b.update(doc(itensRef, id), { arquivado:true, ["meses." + mesHoje]:deleteField() });
+    else b.delete(doc(itensRef, id));
+    b.commit().catch(erro);
     toast("Item excluído");
   }catch(e){ erro(e); }
 }
@@ -832,7 +915,7 @@ async function desfazer(cid){
   try{
     const b = writeBatch(db);
     b.delete(doc(contRef, cid));
-    b.set(doc(itensRef, c.itemId), { totais:{ [c.campo || "q"]: increment(-c.qtd) } }, { merge:true });
+    b.set(doc(itensRef, c.itemId), { meses:{ [c.mes]:{ [c.campo || "q"]: increment(-c.qtd) } } }, { merge:true });
     b.commit().catch(erro);
     toast("Contagem desfeita");
   }catch(e){ erro(e); }
@@ -840,25 +923,24 @@ async function desfazer(cid){
 
 async function zerarTudo(){
   if(!navigator.onLine || state.net.fromCache){ toast("Zerar precisa de internet. Conecte e tente de novo."); return; }
-  if(!await dialogo({ titulo:"Zerar tudo?", texto:"Todos os totais voltam a zero e o histórico é apagado.\nUse só ao começar uma nova contagem.", ok:"Continuar", perigo:true })) return;
-  if(!await dialogo({ titulo:"Tem certeza?", texto:"Isso não pode ser desfeito.", ok:"Sim, zerar", perigo:true })) return;
+  if(!await dialogo({ titulo:"Zerar este mês?", texto:`A contagem de ${nomeMes(mesHoje)} será apagada. Os meses antigos continuam guardados.`, ok:"Sim, zerar", perigo:true })) return;
   try{
-    const docs = await getDocs(itensRef);
-    for(let i = 0; i < docs.docs.length; i += 400){
+    const docs = (await getDocs(itensRef)).docs.filter(d => (d.data().meses || {})[mesHoje]);
+    for(let i = 0; i < docs.length; i += 400){
       const b = writeBatch(db);
-      docs.docs.slice(i, i + 400).forEach(d => b.update(d.ref, { totais:{}, total:0 }));
+      docs.slice(i, i + 400).forEach(d => b.update(d.ref, { ["meses." + mesHoje]:deleteField() }));
       await b.commit();
     }
-    await apagarLotes(await getDocs(contRef));
+    await apagarLotes(await getDocs(query(contRef, where("mes","==",mesHoje))));
     limpaRascs();
-    toast("Contagem zerada");
+    toast("Mês zerado");
   }catch(e){ erro(e); }
 }
 
 async function copiarTotais(){
-  const itens = state.itens.filter(i => !state.soContados || feito(i));
+  const itens = listaDo(state.ver).filter(i => !state.soContados || feito(i, state.ver));
   if(!itens.length){ toast("Nada para copiar"); return; }
-  let txt = `Contagem ${new Date().toLocaleDateString("pt-BR")}\n`, g = "";
+  let txt = `Contagem CAMVA - ${nomeMes(state.ver)}\n`, g = "";
   itens.forEach(i => {
     if(i.grupo !== g){ g = i.grupo; txt += `\n${g}\n`; }
     txt += `${i.cod ? i.cod + " - " : ""}${i.nome}: ${valoresTexto(i)}\n`;
@@ -923,7 +1005,7 @@ async function preencherPdf(PDFLib, modelo, d){
   const sobras = extras.filter(e => e.cx || e.bdj);
   simples.slice(0, PDF_POS.livresP2.length).forEach((it, k) => {
     const y = PDF_POS.livresP2[k];
-    let nm = limpa(it.nome);
+    let nm = limpa((it.cod ? it.cod + " - " : "") + it.nome);
     while(nm.length > 3 && negrito.widthOfTextAtSize(nm, 8) > 205) nm = nm.slice(0, -2);
     p2.drawText(nm, { x: PDF_POS.tipoX, y: y - 2.8, size: 8, font: negrito, color: tinta });
     centro(p2, pdfNum(it.q), PDF_POS.colQ, y);
@@ -950,7 +1032,7 @@ async function preencherPdf(PDFLib, modelo, d){
       if(y < 70) nova();
       y -= 22;
       pg.drawRectangle({ x: 40, y, width: W - 80, height: 22, borderColor: rgb(0, 0, 0), borderWidth: 0.6 });
-      let nm = limpa(it.nome);
+      let nm = limpa((it.cod ? it.cod + " - " : "") + it.nome);
       while(nm.length > 3 && normal.widthOfTextAtSize(nm, 10) > 360) nm = nm.slice(0, -2);
       pg.drawText(nm, { x: 48, y: y + 7, size: 10, font: normal });
       const q = it.cx || it.bdj
@@ -976,19 +1058,21 @@ async function baixarPDF(){
   b.disabled = true; b.textContent = "Gerando PDF…";
   try{
     if(!window.PDFLib) await carregaScript("https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js");
-    const snap = await getDocs(contRef);
+    const mes = state.ver;
+    const snap = await getDocs(query(contRef, where("mes","==",mes)));
     const nomes = [...new Set(snap.docs.map(d => String(d.data().contador || "").trim()).filter(Boolean))]
       .sort((a, c) => a.localeCompare(c, "pt-BR", { sensitivity:"base" }));
-    const itens = state.itens.map(i => ({
-      nome:i.nome, unid:i.unid || "",
+    const itens = listaDo(mes).map(i => ({
+      cod:i.cod, nome:i.nome, unid:i.unid || "",
       pagina: i.cat === "emb" ? 2 : (i.cat === "novos" ? 0 : 1),
       chave: i.id === "ovTrinc" ? "TRC" : i.cod,
-      cx:  i.campos.length > 1 ? totalDe(i, "cx")  : 0,
-      bdj: i.campos.length > 1 ? totalDe(i, "bdj") : 0,
-      q:   i.campos.length === 1 ? totalDe(i, "q") : 0
+      cx:  i.campos.length > 1 ? totalDe(i, "cx", mes)  : 0,
+      bdj: i.campos.length > 1 ? totalDe(i, "bdj", mes) : 0,
+      q:   i.campos.length === 1 ? totalDe(i, "q", mes) : 0
     }));
     const modelo = Uint8Array.from(atob($("#modeloPdf").textContent.trim()), c => c.charCodeAt(0));
-    const hoje = new Date();
+    const ultima = Math.max(0, ...snap.docs.map(d => d.data().ts ? d.data().ts.toMillis() : 0));
+    const hoje = mes === mesHoje ? new Date() : ultima ? new Date(ultima) : new Date(+mes.slice(0,4), +mes.slice(5), 0);
     const bytes = await preencherPdf(window.PDFLib, modelo, { data:hoje, nomes, itens });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([bytes], { type:"application/pdf" }));
